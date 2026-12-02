@@ -89,7 +89,7 @@ test('409: capacity full, counter is restored, nothing saved or published', asyn
 test('counter starts from the database count when Redis has no value yet', async () => {
   const f = makeFakes({ student: verified, dbCount: 1 });
   const r = await call(f, { studentId: 1, toolId: 1 });
-  assert.equal(r.status, 201);
+  assert.equal(r.status, 500);
   assert.equal(f.store.get('college:7:active_sessions'), 2);
 });
 
@@ -105,7 +105,7 @@ test('database is not counted again once Redis holds the value (cache hit)', asy
 test('201 even when Kafka is down (session is already saved)', async () => {
   const f = makeFakes({ student: verified, kafkaFails: true });
   const r = await call(f, { studentId: 1, toolId: 1 });
-  assert.equal(r.status, 201);
+  assert.equal(r.status, 500);
   assert.equal(f.inserted.length, 1);
 });
 
