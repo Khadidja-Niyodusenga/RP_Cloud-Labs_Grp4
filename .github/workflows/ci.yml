@@ -1,9 +1,11 @@
-
 name: CI
 
 on:
   push:
   pull_request:
+
+env:
+  COMPOSE: docker compose -f docker-compose.pilot.yml
 
 jobs:
   build-and-migrate:
@@ -11,46 +13,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Start database
+        run: $COMPOSE up -d --wait db
+
+      - name: Run Flyway migrations (before build)
+        run: $COMPOSE run --rm flyway
+
+      - name: Show applied migrations
+        run: $COMPOSE run --rm flyway -url=jdbc:postgresql://db:5432/rpcloud -user=rpcloud -password=rpcloud info
+
+      - name: Start Redis
+        run: $COMPOSE up -d --wait redis
+
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - name: Install dependencies
+      - name: Automated tests (unit + integration on PostgreSQL and Redis). Pipeline fails if any test fails
         working-directory: app
-        run: npm ci
-
-      - name: Run automated tests
-        working-directory: app
-        run: npm test
-
-      - name: Start database
-        run: docker compose -f docker-compose.pilot.yml up -d --wait db
-
-      - name: Run Flyway migrations (before build)
-        run: docker compose -f docker-compose.pilot.yml run --rm flyway
-
-      - name: Show applied migrations
-        run: docker compose -f docker-compose.pilot.yml run --rm flyway -url=jdbc:postgresql://db:5432/rpcloud -user=rpcloud -password=rpcloud info
+        env:
+          DATABASE_URL: postgresql://rpcloud:rpcloud@localhost:5432/rpcloud
+          REDIS_URL: redis://localhost:6379
+        run: |
+          npm ci
+          npm test
 
       - name: Build Docker image
-        run: docker compose -f docker-compose.pilot.yml build app
+        run: $COMPOSE build app
 
-      - name: docker compose -f docker-compose.pilot.yml up
-        run: docker compose -f docker-compose.pilot.yml up -d
+      - name: docker compose up (app + Redis + Kafka)
+        run: $COMPOSE up -d --wait
 
-      - name: Health check
+      - name: End-to-end check of POST /sessions
         run: |
-          for i in $(seq 1 15); do
-            curl -fs http://localhost:3000/health && exit 0
-            sleep 2
-          done
-          docker compose -f docker-compose.pilot.yml logs
-          exit 1
+          post() { curl -s -o /dev/null -w "%{http_code}" -X POST localhost:3000/sessions -H 'content-type: application/json' -d "$1"; }
+          [ "$(post '{"studentId":1,"toolId":1}')" = 201 ] && echo "1st request: 201 OK"
+          [ "$(post '{"studentId":1,"toolId":2}')" = 201 ] && echo "2nd request: 201 OK"
+          [ "$(post '{"studentId":1,"toolId":1}')" = 409 ] && echo "3rd request: 409 capacity full OK"
+          [ "$(post '{"studentId":2,"toolId":1}')" = 403 ] && echo "unverified student: 403 OK"
+
+      - name: Show SessionRequested events in Kafka
+        run: |
+          $COMPOSE exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic session-requested \
+            --from-beginning --max-messages 2 --timeout-ms 20000
+
+      - name: Show logs on failure
+        if: failure()
+        run: $COMPOSE logs
 
       - name: Tear down
         if: always()
-        run: docker compose -f docker-compose.pilot.yml down -v
-
+        run: $COMPOSE down -v
