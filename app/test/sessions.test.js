@@ -1,43 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { createApp } = require('../src/app');
-const { createSessionService } = require('../src/sessionService');
+const { makeFakes, call, student } = require('./helpers');
 
-// In-memory fakes, so the unit tests need no Postgres, Redis or Kafka
-function makeFakes({ student, toolOk = true, dbCount = 0, kafkaFails = false } = {}) {
-  const store = new Map();
-  const events = [];
-  const inserted = [];
-  return {
-    store, events, inserted,
-    db: {
-      getStudentWithCollege: async () => student ?? null,
-      toolExists: async () => toolOk,
-      countActiveSessions: async () => dbCount,
-      insertSession: async (s, t) => { inserted.push({ s, t }); return { id: inserted.length, status: 'ACTIVE', requested_at: new Date() }; },
-    },
-    cache: {
-      get: async (k) => (store.has(k) ? store.get(k) : null),
-      setIfAbsent: async (k, v) => { if (!store.has(k)) store.set(k, v); },
-      incr: async (k) => { store.set(k, (store.get(k) ?? 0) + 1); return store.get(k); },
-      decr: async (k) => { store.set(k, store.get(k) - 1); return store.get(k); },
-    },
-    publisher: { publish: async (topic, e) => { if (kafkaFails) throw new Error('kafka down'); events.push({ topic, e }); } },
-  };
-}
-
-async function call(fakes, body) {
-  const app = createApp({ sessionService: createSessionService({ ...fakes, log: { error() {} } }) });
-  const server = app.listen(0);
-  try {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/sessions`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-    });
-    return { status: res.status, json: await res.json() };
-  } finally { server.close(); }
-}
-
-const verified = { student_id: 1, college_id: 7, is_verified: true, license_capacity: 2 };
+const verified = student();
 
 test('201: creates session, increments Redis counter and publishes SessionRequested', async () => {
   const f = makeFakes({ student: verified });
@@ -89,7 +54,7 @@ test('409: capacity full, counter is restored, nothing saved or published', asyn
 test('counter starts from the database count when Redis has no value yet', async () => {
   const f = makeFakes({ student: verified, dbCount: 1 });
   const r = await call(f, { studentId: 1, toolId: 1 });
-  assert.equal(r.status, 500);
+  assert.equal(r.status, 201);
   assert.equal(f.store.get('college:7:active_sessions'), 2);
 });
 
@@ -105,7 +70,7 @@ test('database is not counted again once Redis holds the value (cache hit)', asy
 test('201 even when Kafka is down (session is already saved)', async () => {
   const f = makeFakes({ student: verified, kafkaFails: true });
   const r = await call(f, { studentId: 1, toolId: 1 });
-  assert.equal(r.status, 500);
+  assert.equal(r.status, 201);
   assert.equal(f.inserted.length, 1);
 });
 
