@@ -1,8 +1,82 @@
+# name: CI
+
+# on:
+#   push:
+#   pull_request:
+
+# env:
+#   COMPOSE: docker compose -f docker-compose.pilot.yml
+
+# jobs:
+#   build-and-migrate:
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: actions/checkout@v4
+
+#       - name: Start database
+#         run: $COMPOSE up -d --wait db
+
+#       - name: Run Flyway migrations (before build)
+#         run: $COMPOSE run --rm flyway
+
+#       - name: Show applied migrations
+#         run: $COMPOSE run --rm flyway -url=jdbc:postgresql://db:5432/rpcloud -user=rpcloud -password=rpcloud info
+
+#       - name: Start Redis
+#         run: $COMPOSE up -d --wait redis
+
+#       - uses: actions/setup-node@v4
+#         with:
+#           node-version: 22
+#           cache: npm
+#           cache-dependency-path: app/package-lock.json
+
+#       - name: Automated tests (unit + integration on PostgreSQL and Redis). Pipeline fails if any test fails
+#         working-directory: app
+#         env:
+#           DATABASE_URL: postgresql://rpcloud:rpcloud@localhost:5432/rpcloud
+#           REDIS_URL: redis://localhost:6379
+#         run: |
+#           npm ci
+#           npm test
+
+#       - name: Build Docker image
+#         run: $COMPOSE build app
+
+#       - name: docker compose up (app + Redis + Kafka)
+#         run: $COMPOSE up -d --wait
+
+#       - name: End-to-end check of POST /sessions
+#         run: |
+#           post() { curl -s -o /dev/null -w "%{http_code}" -X POST localhost:3000/sessions -H 'content-type: application/json' -d "$1"; }
+#           [ "$(post '{"studentId":1,"toolId":1}')" = 201 ] && echo "1st request: 201 OK"
+#           [ "$(post '{"studentId":1,"toolId":2}')" = 201 ] && echo "2nd request: 201 OK"
+#           [ "$(post '{"studentId":1,"toolId":1}')" = 409 ] && echo "3rd request: 409 capacity full OK"
+#           [ "$(post '{"studentId":2,"toolId":1}')" = 403 ] && echo "unverified student: 403 OK"
+
+#       - name: Show SessionRequested events in Kafka
+#         run: |
+#           $COMPOSE exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+#             --bootstrap-server localhost:9092 --topic session-requested \
+#             --from-beginning --max-messages 2 --timeout-ms 20000
+
+#       - name: Show logs on failure
+#         if: failure()
+#         run: $COMPOSE logs
+
+#       - name: Tear down
+#         if: always()
+#         run: $COMPOSE down -v
+
+
+
+
 name: CI
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 env:
   COMPOSE: docker compose -f docker-compose.pilot.yml
@@ -67,3 +141,43 @@ jobs:
       - name: Tear down
         if: always()
         run: $COMPOSE down -v
+
+  # Continuous deployment: runs only after build-and-migrate (including all automated tests) has passed,
+  # on every merge/push to main (or when started manually from the Actions tab).
+  deploy:
+    needs: build-and-migrate
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: tool-session-service:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t $IMAGE app
+
+      - name: Create Kubernetes cluster (kind)
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: rp-cloud-labs
+
+      - name: Load image into the cluster
+        run: kind load docker-image $IMAGE --name rp-cloud-labs
+
+      - name: Deploy to Kubernetes (apply manifests)
+        run: bash k8s/deploy.sh $IMAGE
+
+      - name: Show pods and services (deployment evidence)
+        run: |
+          kubectl -n rp-cloud-labs get pods -o wide
+          kubectl -n rp-cloud-labs get deploy,svc
+
+      - name: Execute test cases TC01-TC07 against the deployed service
+        run: bash scripts/run-test-cases.sh
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n rp-cloud-labs get pods -o wide || true
+          kubectl -n rp-cloud-labs describe pods || true
+          kubectl -n rp-cloud-labs logs deploy/tool-session-service --all-containers --tail=100 || true

@@ -1,0 +1,21 @@
+# Connection settings for the Tool-Session Service.
+# The Secret holds demo passwords only; use a real secret store in production.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tool-session-config
+  namespace: rp-cloud-labs
+data:
+  PORT: "3000"
+  REDIS_URL: redis://redis:6379
+  KAFKA_BROKERS: kafka:9092
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tool-session-secret
+  namespace: rp-cloud-labs
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: rpcloud
+  DATABASE_URL: postgresql://rpcloud:rpcloud@postgres:5432/rpcloud
