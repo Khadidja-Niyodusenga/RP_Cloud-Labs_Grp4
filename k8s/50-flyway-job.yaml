@@ -1,0 +1,30 @@
+# Runs the Flyway migrations once per deployment. The SQL files come from the
+# ConfigMap "flyway-migrations", which deploy.sh creates from db/migration.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: flyway-migrate
+  namespace: rp-cloud-labs
+spec:
+  backoffLimit: 4
+  template:
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      containers:
+        - name: flyway
+          image: flyway/flyway:10
+          args: ["migrate"]
+          env:
+            - { name: FLYWAY_URL, value: "jdbc:postgresql://postgres:5432/rpcloud" }
+            - { name: FLYWAY_USER, value: rpcloud }
+            - { name: FLYWAY_CONNECT_RETRIES, value: "30" }
+            - name: FLYWAY_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: tool-session-secret, key: POSTGRES_PASSWORD }
+          volumeMounts:
+            - { name: sql, mountPath: /flyway/sql, readOnly: true }
+      volumes:
+        - name: sql
+          configMap:
+            name: flyway-migrations
